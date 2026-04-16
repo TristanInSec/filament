@@ -26,6 +26,12 @@
 using namespace bluevk;
 using namespace utils;
 
+namespace {
+
+constexpr size_t MAX_ACQUIRE_TRY_COUNT = 5;
+
+} // anonymous
+
 namespace filament::backend {
 
 VulkanSwapChain::VulkanSwapChain(VulkanPlatform* platform, VulkanContext const& context,
@@ -149,28 +155,48 @@ void VulkanSwapChain::present(DriverBase& driver) {
     }
 }
 
-void VulkanSwapChain::acquire(bool& resized) {
+void VulkanSwapChain::acquire(bool& recreated) {
     // It's ok to call acquire multiple times due to it being linked to Driver::makeCurrent().
     if (mAcquired) {
         return;
     }
 
-    // Check if the swapchain should be resized.
-    if ((resized = mPlatform->hasResized(swapChain))) {
+    auto recreateSwapchain = [&]() {
+        recreated = true;
         if (mFlushAndWaitOnResize) {
             mCommands->flush();
             mCommands->wait();
         }
         mPlatform->recreate(swapChain);
         update();
+    };
+
+    // Check if the swapchain should be resized. This signal is not perfect; we could also
+    // run into one of the non-VK_SUCCESS when retrying to acquire. See while loop below.
+    if (mPlatform->hasResized(swapChain)) {
+        recreateSwapchain();
     }
 
     VulkanPlatform::ImageSyncData imageSyncData;
-    VkResult const result = mPlatform->acquire(swapChain, &imageSyncData);
+    VkResult result = VK_NOT_READY;
+    size_t acquireTryCount = 0;
+
+    while (acquireTryCount++ < MAX_ACQUIRE_TRY_COUNT && result != VK_SUCCESS) {
+        imageSyncData = {};
+        result = mPlatform->acquire(swapChain, &imageSyncData);
+
+        // For these cases, we recreate the swapchain and retry acquiring
+        if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) {
+            recreateSwapchain();
+        } else {
+            break;
+        }
+    }
 
     if (result != VK_SUCCESS) {
         // We just don't set mAcquired here so the next present will just skip.
-        FVK_LOGD << "Failed to acquire next image in the swapchain result=" << (int) result;
+        // TODO: Maybe we should consider just throwing here, because the system is in a bad state.
+        FVK_LOGW << "Failed to acquire next image in the swapchain result=" << (int) result;
         return;
     }
 
